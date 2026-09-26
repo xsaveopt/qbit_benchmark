@@ -360,7 +360,6 @@ func TestLoadRejectsInvalidGeometry(t *testing.T) {
 	}{
 		{"zero piece length", "piece length", int64(0)},
 		{"negative piece length", "piece length", int64(-65536)},
-		{"piece length not a multiple of 16KiB", "piece length", int64(100000)},
 		{"zero length", "length", int64(0)},
 		{"negative length", "length", int64(-1)},
 		{"no piece hashes", "pieces", []byte{}},

@@ -190,6 +190,15 @@ func Load(path string) (t *Torrent, announce string, err error) {
 	if !ok1 || !ok2 || !ok3 {
 		return nil, "", errors.New("metainfo: malformed info dict")
 	}
+	if pieceLen <= 0 {
+		return nil, "", errors.New("metainfo: piece length must be positive")
+	}
+	if length <= 0 {
+		return nil, "", errors.New("metainfo: total size must be positive")
+	}
+	if int64(len(pieces)) != ((length+pieceLen-1)/pieceLen)*20 {
+		return nil, "", errors.New("metainfo: piece hashes do not match the torrent size")
+	}
 	out := &Torrent{
 		Name:        string(name),
 		PieceLength: pieceLen,
