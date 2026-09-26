@@ -131,7 +131,11 @@ func (tr *Tracker) Announce(w http.ResponseWriter, r *http.Request) {
 	}
 	total := 0
 	for _, ps := range tr.swarm {
-		total += len(ps)
+		for _, p := range ps {
+			if now.Sub(p.seen) <= peerTTL {
+				total++
+			}
+		}
 	}
 	tr.mu.Unlock()
 	tr.m.SwarmPeers.Set(int64(total))
