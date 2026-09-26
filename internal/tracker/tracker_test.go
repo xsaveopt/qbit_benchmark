@@ -366,3 +366,142 @@ func TestConcurrentAnnouncesAreSafe(t *testing.T) {
 		<-done
 	}
 }
+
+func TestSwarmPeersGaugeTracksAnnouncesAndStops(t *testing.T) {
+	tr, _ := newTestTracker(t)
+	other := [20]byte{20, 19, 18}
+	first := announceParams{
+		infoHash:   testInfoHash,
+		peerID:     "-QB5000-gauge0000001",
+		port:       "6881",
+		left:       "1",
+		remoteAddr: "192.0.2.10:40000",
+	}
+	decodeResponse(t, announce(t, tr, first))
+	decodeResponse(t, announce(t, tr, announceParams{
+		infoHash:   other,
+		peerID:     "-QB5000-gauge0000002",
+		port:       "6882",
+		left:       "1",
+		remoteAddr: "192.0.2.11:40001",
+	}))
+	if got := tr.m.SwarmPeers.Value(); got != 2 {
+		t.Fatalf("swarm peers = %d, want 2", got)
+	}
+	decodeResponse(t, announce(t, tr, first))
+	if got := tr.m.SwarmPeers.Value(); got != 2 {
+		t.Fatalf("swarm peers after a re-announce = %d, want 2", got)
+	}
+	first.event = "stopped"
+	decodeResponse(t, announce(t, tr, first))
+	if got := tr.m.SwarmPeers.Value(); got != 1 {
+		t.Fatalf("swarm peers after a stop = %d, want 1", got)
+	}
+}
+
+func TestSwarmPeersGaugeExcludesExpiredPeersInOtherSwarms(t *testing.T) {
+	tr, _ := newTestTracker(t)
+	decodeResponse(t, announce(t, tr, announceParams{
+		infoHash:   testInfoHash,
+		peerID:     "-QB5000-stale0000000",
+		port:       "6881",
+		left:       "1",
+		remoteAddr: "192.0.2.10:40000",
+	}))
+	tr.mu.Lock()
+	for id, e := range tr.swarm[string(testInfoHash[:])] {
+		e.seen = e.seen.Add(-peerTTL - time.Minute)
+		tr.swarm[string(testInfoHash[:])][id] = e
+	}
+	tr.mu.Unlock()
+
+	decodeResponse(t, announce(t, tr, announceParams{
+		infoHash:   [20]byte{20, 19, 18},
+		peerID:     "-QB5000-fresh0000000",
+		port:       "6882",
+		left:       "1",
+		remoteAddr: "192.0.2.11:40001",
+	}))
+	if got := tr.m.SwarmPeers.Value(); got != 1 {
+		t.Fatalf("swarm peers = %d, want 1 because the other peer has expired", got)
+	}
+}
+
+func TestAnnounceWithoutAUsableLeftCountsAsLeecher(t *testing.T) {
+	for _, left := range []string{"", "abc", "-1", "1.5"} {
+		t.Run("left="+left, func(t *testing.T) {
+			tr, _ := newTestTracker(t)
+			dict := decodeResponse(t, announce(t, tr, announceParams{
+				infoHash:   testInfoHash,
+				peerID:     "-QB5000-noleft000000",
+				port:       "6881",
+				left:       left,
+				remoteAddr: "192.0.2.10:40000",
+			}))
+			if dict["complete"].(int64) != 0 || dict["incomplete"].(int64) != 1 {
+				t.Fatalf("complete = %v, incomplete = %v, want 0 and 1", dict["complete"], dict["incomplete"])
+			}
+		})
+	}
+}
+
+func TestAnnounceAcceptsPortBoundaries(t *testing.T) {
+	for _, port := range []string{"1", "65535"} {
+		t.Run(port, func(t *testing.T) {
+			tr, _ := newTestTracker(t)
+			decodeResponse(t, announce(t, tr, announceParams{
+				infoHash:   testInfoHash,
+				peerID:     "-QB5000-boundary0000",
+				port:       port,
+				left:       "1",
+				remoteAddr: "192.0.2.10:40000",
+			}))
+			peers := peerList(t, decodeResponse(t, announce(t, tr, announceParams{
+				infoHash:   testInfoHash,
+				peerID:     "-QB5000-observer0000",
+				port:       "6881",
+				left:       "1",
+				remoteAddr: "192.0.2.11:40001",
+			})))
+			if len(peers) != 1 || peers[0] != "192.0.2.10:"+port {
+				t.Fatalf("peers = %v, want [192.0.2.10:%s]", peers, port)
+			}
+		})
+	}
+}
+
+func TestReannounceUpdatesThePeerInPlace(t *testing.T) {
+	tr, _ := newTestTracker(t)
+	p := announceParams{
+		infoHash:   testInfoHash,
+		peerID:     "-QB5000-moving000000",
+		port:       "6881",
+		left:       "1048576",
+		remoteAddr: "192.0.2.10:40000",
+	}
+	decodeResponse(t, announce(t, tr, p))
+	p.port = "6882"
+	p.left = "0"
+	p.event = "completed"
+	dict := decodeResponse(t, announce(t, tr, p))
+	if dict["complete"].(int64) != 1 || dict["incomplete"].(int64) != 0 {
+		t.Fatalf("complete = %v, incomplete = %v, want 1 and 0", dict["complete"], dict["incomplete"])
+	}
+
+	peers := peerList(t, decodeResponse(t, announce(t, tr, announceParams{
+		infoHash:   testInfoHash,
+		peerID:     "-QB5000-observer0000",
+		port:       "6883",
+		left:       "1",
+		remoteAddr: "192.0.2.11:40001",
+	})))
+	if len(peers) != 1 || peers[0] != "192.0.2.10:6882" {
+		t.Fatalf("peers = %v, want only the updated endpoint", peers)
+	}
+	tr.mu.Lock()
+	size := len(tr.swarm[string(testInfoHash[:])])
+	tr.mu.Unlock()
+	if size != 2 {
+		t.Fatalf("swarm holds %d peers, want 2", size)
+	}
+}

@@ -3,6 +3,7 @@ package bencode
 import (
 	"bytes"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -168,5 +169,66 @@ func TestRoundTrip(t *testing.T) {
 	}
 	if !bytes.Equal(raw, reencoded) {
 		t.Fatal("re-encoding a decoded value produced different bytes")
+	}
+}
+
+func TestUnmarshalRejectsNonCanonicalNumbers(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+	}{
+		{"empty integer", "ie"},
+		{"integer with leading zero", "i03e"},
+		{"negative integer with leading zero", "i-03e"},
+		{"negative zero", "i-0e"},
+		{"integer with plus sign", "i+5e"},
+		{"integer with space", "i 5e"},
+		{"negative string length", "-1:a"},
+		{"string length with leading zero", "03:abc"},
+		{"string length with plus sign", "+3:abc"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if v, err := Unmarshal([]byte(tc.in)); err == nil {
+				t.Fatalf("Unmarshal(%q) = %#v, want an error", tc.in, v)
+			}
+		})
+	}
+}
+
+func TestUnmarshalAcceptsCanonicalZero(t *testing.T) {
+	v, err := Unmarshal([]byte("i0e"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v != int64(0) {
+		t.Fatalf("got %v, want 0", v)
+	}
+	s, err := Unmarshal([]byte("0:"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(s.([]byte)) != 0 {
+		t.Fatalf("got %q, want an empty string", s)
+	}
+}
+
+func TestUnmarshalAcceptsModestNesting(t *testing.T) {
+	const depth = 64
+	in := strings.Repeat("l", depth) + strings.Repeat("e", depth)
+	if _, err := Unmarshal([]byte(in)); err != nil {
+		t.Fatalf("nesting of %d levels was rejected: %v", depth, err)
+	}
+}
+
+func TestUnmarshalRejectsExcessiveNesting(t *testing.T) {
+	const depth = 100000
+	for _, open := range []string{"l", "d1:k"} {
+		t.Run(open, func(t *testing.T) {
+			in := strings.Repeat(open, depth) + "i0e" + strings.Repeat("e", depth)
+			if _, err := Unmarshal([]byte(in)); err == nil {
+				t.Fatalf("nesting of %d levels was accepted", depth)
+			}
+		})
 	}
 }

@@ -3,6 +3,7 @@ package metainfo
 import (
 	"bytes"
 	"crypto/sha1"
+	"fmt"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -275,5 +276,127 @@ func writeFile(t *testing.T, path string, data []byte) {
 	t.Helper()
 	if err := os.WriteFile(path, data, 0o644); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func validInfo() map[string]any {
+	return map[string]any{
+		"name":         "bench",
+		"piece length": int64(65536),
+		"length":       int64(2 * 65536),
+		"pieces":       make([]byte, 40),
+		seedKey:        make([]byte, 16),
+	}
+}
+
+func loadWithoutPanic(t *testing.T, path string) (tor *Torrent, err error) {
+	t.Helper()
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("Load panicked: %v", r)
+		}
+	}()
+	tor, _, err = Load(path)
+	if err == nil {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Fatalf("loaded torrent panicked when used: %v", r)
+			}
+		}()
+		_ = tor.NumPieces()
+	}
+	return tor, err
+}
+
+func TestLoadRejectsMalformedMetadata(t *testing.T) {
+	dir := t.TempDir()
+	without := func(key string) map[string]any {
+		info := validInfo()
+		delete(info, key)
+		return info
+	}
+	with := func(key string, v any) map[string]any {
+		info := validInfo()
+		info[key] = v
+		return info
+	}
+	cases := []struct {
+		name string
+		top  any
+	}{
+		{"top level is a list", []any{}},
+		{"top level is an integer", int64(1)},
+		{"info missing", map[string]any{"announce": "http://example.invalid/announce"}},
+		{"info is a string", map[string]any{"info": "nope"}},
+		{"piece length missing", map[string]any{"info": without("piece length")}},
+		{"piece length is a string", map[string]any{"info": with("piece length", "65536")}},
+		{"length missing", map[string]any{"info": without("length")}},
+		{"length is a list", map[string]any{"info": with("length", []any{})}},
+		{"pieces missing", map[string]any{"info": without("pieces")}},
+		{"pieces is an integer", map[string]any{"info": with("pieces", int64(0))}},
+		{"seed is an integer", map[string]any{"info": with(seedKey, int64(0))}},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := bencode.Marshal(tc.top)
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, fmt.Sprintf("malformed%d.torrent", i))
+			writeFile(t, path, raw)
+			if _, err := loadWithoutPanic(t, path); err == nil {
+				t.Fatal("expected an error")
+			}
+		})
+	}
+}
+
+func TestLoadRejectsInvalidGeometry(t *testing.T) {
+	dir := t.TempDir()
+	cases := []struct {
+		name  string
+		key   string
+		value any
+	}{
+		{"zero piece length", "piece length", int64(0)},
+		{"negative piece length", "piece length", int64(-65536)},
+		{"piece length not a multiple of 16KiB", "piece length", int64(100000)},
+		{"zero length", "length", int64(0)},
+		{"negative length", "length", int64(-1)},
+		{"no piece hashes", "pieces", []byte{}},
+		{"too few piece hashes", "pieces", make([]byte, 20)},
+		{"too many piece hashes", "pieces", make([]byte, 60)},
+		{"piece hashes not a multiple of 20 bytes", "pieces", make([]byte, 41)},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			info := validInfo()
+			info[tc.key] = tc.value
+			raw, err := bencode.Marshal(map[string]any{"info": info})
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, fmt.Sprintf("geometry%d.torrent", i))
+			writeFile(t, path, raw)
+			if _, err := loadWithoutPanic(t, path); err == nil {
+				t.Fatalf("Load accepted %s = %v", tc.key, tc.value)
+			}
+		})
+	}
+}
+
+func TestLoadAcceptsConsistentHandWrittenMetadata(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "valid.torrent")
+	raw, err := bencode.Marshal(map[string]any{"info": validInfo()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, path, raw)
+	tor, err := loadWithoutPanic(t, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tor.NumPieces() != 2 || tor.Name != "bench" {
+		t.Fatalf("unexpected torrent %+v", tor)
 	}
 }

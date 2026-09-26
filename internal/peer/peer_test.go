@@ -3,7 +3,10 @@ package peer
 import (
 	"bytes"
 	"encoding/binary"
+	"io"
 	"net"
+	"runtime"
+	"sync"
 	"testing"
 	"time"
 
@@ -273,5 +276,362 @@ func TestParallelLeechersEachGetEverything(t *testing.T) {
 func TestResultMBpsWithoutDuration(t *testing.T) {
 	if got := (Result{Bytes: 1000}).MBps(); got != 0 {
 		t.Fatalf("MBps = %v, want 0", got)
+	}
+}
+
+func requestPayload(index, begin, length uint32) []byte {
+	payload := make([]byte, 12)
+	binary.BigEndian.PutUint32(payload[0:4], index)
+	binary.BigEndian.PutUint32(payload[4:8], begin)
+	binary.BigEndian.PutUint32(payload[8:12], length)
+	return payload
+}
+
+func handshakeAndUnchoke(t *testing.T, addr string, tor *metainfo.Torrent) net.Conn {
+	t.Helper()
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	if err := writeHandshake(conn, tor.InfoHash(), NewPeerID()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readHandshake(conn); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeMessage(conn, msgInterested, nil); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		msg, err := readMessage(conn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if msg != nil && msg.id == msgUnchoke {
+			return conn
+		}
+	}
+}
+
+func expectBlock(t *testing.T, conn net.Conn, tor *metainfo.Torrent, index, begin, length int) {
+	t.Helper()
+	msg, err := readMessage(conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if msg == nil || msg.id != msgPiece {
+		t.Fatalf("got %#v, want a piece message", msg)
+	}
+	if len(msg.payload) < 8 {
+		t.Fatalf("piece payload is %d bytes, shorter than its header", len(msg.payload))
+	}
+	gotIndex := int(binary.BigEndian.Uint32(msg.payload[0:4]))
+	gotBegin := int(binary.BigEndian.Uint32(msg.payload[4:8]))
+	if gotIndex != index || gotBegin != begin {
+		t.Fatalf("got a piece for index=%d begin=%d with %d bytes, want index=%d begin=%d", gotIndex, gotBegin, len(msg.payload)-8, index, begin)
+	}
+	if !bytes.Equal(msg.payload[8:], tor.Block(index, begin, length)) {
+		t.Fatalf("payload for piece %d at %d does not match the torrent data", index, begin)
+	}
+}
+
+func TestSeederIgnoresInvalidRequests(t *testing.T) {
+	tor := testTorrent(t, 2*65536)
+	cases := []struct {
+		name                 string
+		index, begin, length uint32
+	}{
+		{"index past end", 2, 0, 16384},
+		{"largest index", 0xFFFFFFFF, 0, 16384},
+		{"begin at piece end", 0, 65536, 16384},
+		{"begin past piece end", 1, 1 << 20, 16384},
+		{"largest begin", 0, 0xFFFFFFFF, 16384},
+		{"zero length", 0, 0, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			addr, m := startSeeder(t, tor)
+			conn := handshakeAndUnchoke(t, addr, tor)
+			if err := writeMessage(conn, msgRequest, requestPayload(tc.index, tc.begin, tc.length)); err != nil {
+				t.Fatal(err)
+			}
+			if err := writeMessage(conn, msgRequest, requestPayload(1, 16384, 16384)); err != nil {
+				t.Fatal(err)
+			}
+			expectBlock(t, conn, tor, 1, 16384, 16384)
+			if got := m.PiecesServed.Value(); got != 1 {
+				t.Fatalf("seeder counted %d pieces served, want only the valid one", got)
+			}
+			if got := m.BytesServed.Value(); got != 16384 {
+				t.Fatalf("seeder counted %d bytes served, want 16384", got)
+			}
+		})
+	}
+}
+
+func TestSeederSkipsMalformedMessages(t *testing.T) {
+	tor := testTorrent(t, 65536)
+	addr, m := startSeeder(t, tor)
+	conn := handshakeAndUnchoke(t, addr, tor)
+
+	if err := writeMessage(conn, msgRequest, []byte{0, 0, 0, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeMessage(conn, 20, []byte{1, 2, 3}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Write([]byte{0, 0, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeMessage(conn, msgRequest, requestPayload(0, 0, 16384)); err != nil {
+		t.Fatal(err)
+	}
+	expectBlock(t, conn, tor, 0, 0, 16384)
+	if got := m.Requests.Value(); got != 1 {
+		t.Fatalf("seeder counted %d requests, want 1", got)
+	}
+}
+
+func TestSeederDropsAHandshakeWithoutProtocol(t *testing.T) {
+	tor := testTorrent(t, 65536)
+	addr, _ := startSeeder(t, tor)
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	ih := tor.InfoHash()
+	hs := append([]byte{0}, make([]byte, 8)...)
+	hs = append(hs, ih[:]...)
+	hs = append(hs, make([]byte, 20)...)
+	if _, err := conn.Write(hs); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := conn.Read(make([]byte, 1)); err == nil {
+		t.Fatalf("seeder answered %d bytes to a handshake with an empty protocol string", n)
+	}
+}
+
+func TestReadHandshakeRejectsEmptyProtocol(t *testing.T) {
+	var buf bytes.Buffer
+	buf.WriteByte(0)
+	buf.Write(make([]byte, 48))
+	if _, err := readHandshake(&buf); err == nil {
+		t.Fatal("expected an error for an empty protocol string")
+	}
+}
+
+func TestReadMessageRejectsTruncatedPayload(t *testing.T) {
+	var buf bytes.Buffer
+	buf.Write([]byte{0, 0, 0, 10, msgPiece, 1, 2})
+	if _, err := readMessage(&buf); err == nil {
+		t.Fatal("expected an error for a truncated message")
+	}
+}
+
+func TestReadMessageRefusesOversizedLengthBeforeAllocating(t *testing.T) {
+	var hdr [4]byte
+	binary.BigEndian.PutUint32(hdr[:], 1<<28)
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	_, err := readMessage(bytes.NewReader(hdr[:]))
+	runtime.ReadMemStats(&after)
+	if err == nil {
+		t.Fatal("expected an error for a 256 MiB message")
+	}
+	if grew := after.TotalAlloc - before.TotalAlloc; grew > 1<<20 {
+		t.Fatalf("readMessage allocated %d bytes for a length prefix it should have refused", grew)
+	}
+}
+
+type pieceResponder func(w io.Writer, index, begin, length int) error
+
+func sendPiece(w io.Writer, index, begin int, data []byte) error {
+	payload := make([]byte, 8+len(data))
+	binary.BigEndian.PutUint32(payload[0:4], uint32(index))
+	binary.BigEndian.PutUint32(payload[4:8], uint32(begin))
+	copy(payload[8:], data)
+	return writeMessage(w, msgPiece, payload)
+}
+
+func startFakeSeeder(t *testing.T, tor *metainfo.Torrent, handshake bool, respond pieceResponder) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var conns []net.Conn
+	closed := false
+	t.Cleanup(func() {
+		_ = ln.Close()
+		mu.Lock()
+		closed = true
+		for _, c := range conns {
+			_ = c.Close()
+		}
+		mu.Unlock()
+	})
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			if closed {
+				mu.Unlock()
+				_ = conn.Close()
+				return
+			}
+			conns = append(conns, conn)
+			mu.Unlock()
+			go serveFake(conn, tor, handshake, respond)
+		}
+	}()
+	return ln.Addr().String()
+}
+
+func serveFake(conn net.Conn, tor *metainfo.Torrent, handshake bool, respond pieceResponder) {
+	defer func() { _ = conn.Close() }()
+	_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
+	if !handshake {
+		_, _ = io.Copy(io.Discard, conn)
+		return
+	}
+	if _, err := readHandshake(conn); err != nil {
+		return
+	}
+	if err := writeHandshake(conn, tor.InfoHash(), NewPeerID()); err != nil {
+		return
+	}
+	for {
+		msg, err := readMessage(conn)
+		if err != nil {
+			return
+		}
+		if msg == nil {
+			continue
+		}
+		switch msg.id {
+		case msgInterested:
+			if err := writeMessage(conn, msgUnchoke, nil); err != nil {
+				return
+			}
+		case msgRequest:
+			if len(msg.payload) < 12 || respond == nil {
+				continue
+			}
+			index := int(binary.BigEndian.Uint32(msg.payload[0:4]))
+			begin := int(binary.BigEndian.Uint32(msg.payload[4:8]))
+			length := int(binary.BigEndian.Uint32(msg.payload[8:12]))
+			if err := respond(conn, index, begin, length); err != nil {
+				return
+			}
+		}
+	}
+}
+
+func downloadWithin(t *testing.T, tor *metainfo.Torrent, addr string, limit time.Duration) (Result, error) {
+	t.Helper()
+	type outcome struct {
+		res Result
+		err error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		res, err := NewLeecher(tor).Download(addr)
+		done <- outcome{res, err}
+	}()
+	select {
+	case o := <-done:
+		return o.res, o.err
+	case <-time.After(limit):
+		t.Fatalf("Download did not return within %s", limit)
+		return Result{}, nil
+	}
+}
+
+func TestLeecherGivesUpOnASilentPeer(t *testing.T) {
+	tor := testTorrent(t, 2*65536)
+	cases := []struct {
+		name      string
+		handshake bool
+	}{
+		{"silent before the handshake", false},
+		{"silent after unchoking", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			addr := startFakeSeeder(t, tor, tc.handshake, nil)
+			if _, err := downloadWithin(t, tor, addr, 15*time.Second); err == nil {
+				t.Fatal("expected an error from a peer that never answers")
+			}
+		})
+	}
+}
+
+func TestLeecherAcceptsAnHonestFakePeer(t *testing.T) {
+	tor := testTorrent(t, 2*65536+1000)
+	addr := startFakeSeeder(t, tor, true, func(w io.Writer, index, begin, length int) error {
+		return sendPiece(w, index, begin, tor.Block(index, begin, length))
+	})
+	res, err := downloadWithin(t, tor, addr, 15*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Bytes != tor.TotalSize {
+		t.Fatalf("downloaded %d bytes, want %d", res.Bytes, tor.TotalSize)
+	}
+}
+
+func TestLeecherRejectsBadPieces(t *testing.T) {
+	tor := testTorrent(t, 2*65536)
+	cases := []struct {
+		name    string
+		respond func(tor *metainfo.Torrent) pieceResponder
+	}{
+		{"block at an offset that was never requested", func(tor *metainfo.Torrent) pieceResponder {
+			return func(w io.Writer, index, begin, length int) error {
+				return sendPiece(w, index, begin+1, make([]byte, length))
+			}
+		}},
+		{"block for a piece that does not exist", func(tor *metainfo.Torrent) pieceResponder {
+			return func(w io.Writer, index, begin, length int) error {
+				return sendPiece(w, index+100, begin, make([]byte, length))
+			}
+		}},
+		{"block with corrupt data", func(tor *metainfo.Torrent) pieceResponder {
+			return func(w io.Writer, index, begin, length int) error {
+				data := tor.Block(index, begin, length)
+				for i := range data {
+					data[i] ^= 0xFF
+				}
+				return sendPiece(w, index, begin, data)
+			}
+		}},
+		{"block shorter than requested", func(tor *metainfo.Torrent) pieceResponder {
+			return func(w io.Writer, index, begin, length int) error {
+				return sendPiece(w, index, begin, tor.Block(index, begin, length/2))
+			}
+		}},
+		{"piece message shorter than its header", func(tor *metainfo.Torrent) pieceResponder {
+			return func(w io.Writer, index, begin, length int) error {
+				return writeMessage(w, msgPiece, []byte{0, 0, 0, 0})
+			}
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			addr := startFakeSeeder(t, tor, true, tc.respond(tor))
+			res, err := downloadWithin(t, tor, addr, 15*time.Second)
+			if err == nil {
+				t.Fatalf("Download accepted bad pieces and reported %d bytes", res.Bytes)
+			}
+		})
 	}
 }

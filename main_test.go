@@ -1044,10 +1044,18 @@ func TestCmdServeGeneratesATorrentWhenNoneIsGiven(t *testing.T) {
 	if tor.Name != "generated" || tor.TotalSize != 64<<10 {
 		t.Fatalf("unexpected torrent %+v", tor)
 	}
-	if announce != "http://127.0.0.1:0/announce" {
-		t.Fatalf("announce = %q, want it derived from -http", announce)
+	_, httpPort, err := net.SplitHostPort(httpAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantAnnounce := "http://127.0.0.1:" + httpPort + "/announce"
+	if announce != wantAnnounce {
+		t.Fatalf("announce = %q, want %q from the port the tracker actually listens on", announce, wantAnnounce)
 	}
 	got := out.String()
+	if !strings.Contains(got, "announce: "+wantAnnounce) {
+		t.Fatalf("output %q does not print the announce URL clients can reach", got)
+	}
 	if !strings.Contains(got, "generated "+outPath) {
 		t.Fatalf("output %q does not report the generated file", got)
 	}
@@ -1098,5 +1106,43 @@ func TestCmdServeReportsSetupFailures(t *testing.T) {
 				t.Fatalf("cmdServe(%v) returned no error", tc.args)
 			}
 		})
+	}
+}
+
+func TestParseSizeRejectsValuesThatDoNotFit(t *testing.T) {
+	for _, in := range []string{"9999999999GiB", "1e30B", "1e19", "99999999999999999999", "NaNMiB", "InfGiB", "-InfKiB", "+Inf B"} {
+		t.Run(in, func(t *testing.T) {
+			if got, err := parseSize(in); err == nil {
+				t.Fatalf("parseSize(%q) = %d, want an error", in, got)
+			}
+		})
+	}
+}
+
+func TestCmdServeKeepsTheAnnounceOfAGivenTorrent(t *testing.T) {
+	const fileAnnounce = "http://192.0.2.1:6969/announce"
+	tor := newTestTorrent(t, 16384)
+	path := filepath.Join(t.TempDir(), "remote.torrent")
+	if err := tor.WriteFile(path, fileAnnounce); err != nil {
+		t.Fatal(err)
+	}
+
+	out, _ := startServe(t,
+		"-torrent", path,
+		"-http", "127.0.0.1:0",
+		"-peer", "127.0.0.1:0",
+	)
+	_, peerAddr := serveListeners(t, out)
+	_, peerPort, err := net.SplitHostPort(peerAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"announce: " + fileAnnounce,
+		"advertising seeder to the swarm as 192.0.2.1:" + peerPort,
+	} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("output %q does not contain %q", out.String(), want)
+		}
 	}
 }
