@@ -11,9 +11,30 @@ func Unmarshal(data []byte) (any, error) {
 	return d.value()
 }
 
+const maxDepth = 256
+
 type decoder struct {
-	data []byte
-	pos  int
+	data  []byte
+	pos   int
+	depth int
+}
+
+func canonicalDigits(b []byte, signed bool) bool {
+	if signed && len(b) > 0 && b[0] == '-' {
+		b = b[1:]
+		if len(b) == 1 && b[0] == '0' {
+			return false
+		}
+	}
+	if len(b) == 0 {
+		return false
+	}
+	for _, c := range b {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return b[0] != '0' || len(b) == 1
 }
 
 func (d *decoder) value() (any, error) {
@@ -23,9 +44,15 @@ func (d *decoder) value() (any, error) {
 	switch c := d.data[d.pos]; {
 	case c == 'i':
 		return d.integer()
-	case c == 'l':
-		return d.list()
-	case c == 'd':
+	case c == 'l' || c == 'd':
+		if d.depth >= maxDepth {
+			return nil, errors.New("bencode: nesting too deep")
+		}
+		d.depth++
+		defer func() { d.depth-- }()
+		if c == 'l' {
+			return d.list()
+		}
 		return d.dict()
 	case c >= '0' && c <= '9':
 		return d.str()
@@ -43,6 +70,9 @@ func (d *decoder) integer() (int64, error) {
 	if d.pos >= len(d.data) {
 		return 0, io.ErrUnexpectedEOF
 	}
+	if !canonicalDigits(d.data[start:d.pos], true) {
+		return 0, errors.New("bencode: non-canonical integer")
+	}
 	n, err := strconv.ParseInt(string(d.data[start:d.pos]), 10, 64)
 	if err != nil {
 		return 0, err
@@ -58,6 +88,9 @@ func (d *decoder) str() ([]byte, error) {
 	}
 	if d.pos >= len(d.data) {
 		return nil, io.ErrUnexpectedEOF
+	}
+	if !canonicalDigits(d.data[start:d.pos], false) {
+		return nil, errors.New("bencode: non-canonical string length")
 	}
 	n, err := strconv.Atoi(string(d.data[start:d.pos]))
 	if err != nil {
