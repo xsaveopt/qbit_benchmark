@@ -1,7 +1,9 @@
 package peer
 
 import (
+	"bytes"
 	"encoding/binary"
+	"errors"
 	"net"
 	"time"
 
@@ -10,6 +12,7 @@ import (
 
 const blockSize = 16 * 1024
 const pipelineWindow = 64
+const ioTimeout = 10 * time.Second
 
 type Result struct {
 	Bytes    int64
@@ -37,11 +40,14 @@ type blockReq struct {
 }
 
 func (l *Leecher) Download(addr string) (Result, error) {
-	conn, err := net.Dial("tcp", addr)
+	conn, err := net.DialTimeout("tcp", addr, ioTimeout)
 	if err != nil {
 		return Result{}, err
 	}
 	defer func() { _ = conn.Close() }()
+	if err := conn.SetDeadline(time.Now().Add(ioTimeout)); err != nil {
+		return Result{}, err
+	}
 
 	if err := writeHandshake(conn, l.t.InfoHash(), l.peerID); err != nil {
 		return Result{}, err
@@ -53,6 +59,9 @@ func (l *Leecher) Download(addr string) (Result, error) {
 		return Result{}, err
 	}
 	for {
+		if err := conn.SetDeadline(time.Now().Add(ioTimeout)); err != nil {
+			return Result{}, err
+		}
 		msg, err := readMessage(conn)
 		if err != nil {
 			return Result{}, err
@@ -66,10 +75,12 @@ func (l *Leecher) Download(addr string) (Result, error) {
 	start := time.Now()
 	var got int64
 	sendIdx := 0
+	pending := make(map[[2]int]int)
 
 	send := func() error {
 		b := blocks[sendIdx]
 		sendIdx++
+		pending[[2]int{b.index, b.begin}] = b.length
 		payload := make([]byte, 12)
 		binary.BigEndian.PutUint32(payload[0:4], uint32(b.index))
 		binary.BigEndian.PutUint32(payload[4:8], uint32(b.begin))
@@ -84,6 +95,9 @@ func (l *Leecher) Download(addr string) (Result, error) {
 	}
 
 	for received := 0; received < len(blocks); {
+		if err := conn.SetDeadline(time.Now().Add(ioTimeout)); err != nil {
+			return Result{}, err
+		}
 		msg, err := readMessage(conn)
 		if err != nil {
 			return Result{}, err
@@ -91,7 +105,22 @@ func (l *Leecher) Download(addr string) (Result, error) {
 		if msg == nil || msg.id != msgPiece {
 			continue
 		}
-		got += int64(len(msg.payload) - 8)
+		if len(msg.payload) < 8 {
+			return Result{}, errors.New("peer: piece message shorter than its header")
+		}
+		index := int(binary.BigEndian.Uint32(msg.payload[0:4]))
+		begin := int(binary.BigEndian.Uint32(msg.payload[4:8]))
+		key := [2]int{index, begin}
+		length, ok := pending[key]
+		if !ok {
+			return Result{}, errors.New("peer: received a block that was not requested")
+		}
+		delete(pending, key)
+		data := msg.payload[8:]
+		if len(data) != length || !bytes.Equal(data, l.t.Block(index, begin, length)) {
+			return Result{}, errors.New("peer: received a block with bad data")
+		}
+		got += int64(len(data))
 		received++
 		if sendIdx < len(blocks) {
 			if err := send(); err != nil {

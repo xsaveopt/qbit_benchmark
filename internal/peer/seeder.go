@@ -64,6 +64,9 @@ func (s *Seeder) handle(conn net.Conn) {
 			begin := int(binary.BigEndian.Uint32(msg.payload[4:8]))
 			length := int(binary.BigEndian.Uint32(msg.payload[8:12]))
 			block := s.t.Block(index, begin, length)
+			if len(block) == 0 {
+				continue
+			}
 			resp := make([]byte, 8+len(block))
 			binary.BigEndian.PutUint32(resp[0:4], uint32(index))
 			binary.BigEndian.PutUint32(resp[4:8], uint32(begin))

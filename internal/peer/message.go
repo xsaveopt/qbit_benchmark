@@ -2,8 +2,11 @@ package peer
 
 import (
 	"encoding/binary"
+	"errors"
 	"io"
 )
+
+const maxMessageLength = 1 << 24
 
 const (
 	msgUnchoke    = 1
@@ -28,6 +31,9 @@ func readMessage(r io.Reader) (*message, error) {
 	length := binary.BigEndian.Uint32(lenBuf[:])
 	if length == 0 {
 		return nil, nil
+	}
+	if length > maxMessageLength {
+		return nil, errors.New("peer: message too large")
 	}
 	buf := make([]byte, length)
 	if _, err := io.ReadFull(r, buf); err != nil {
