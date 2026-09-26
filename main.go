@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -103,27 +104,17 @@ func cmdServe(ctx context.Context, args []string, out, errOut io.Writer) error {
 	}
 
 	ann := *announce
-	if ann == "" {
-		ann = "http://127.0.0.1" + portOf(*httpAddr) + "/announce"
-	}
 
 	var t *metainfo.Torrent
 	if *torrentPath != "" {
-		loaded, _, err := metainfo.Load(*torrentPath)
+		loaded, fileAnn, err := metainfo.Load(*torrentPath)
 		if err != nil {
 			return err
 		}
 		t = loaded
-	} else {
-		built, err := buildTorrent(*name, *size, *piece)
-		if err != nil {
-			return err
+		if ann == "" {
+			ann = fileAnn
 		}
-		if err := built.WriteFile(*outPath, ann); err != nil {
-			return err
-		}
-		t = built
-		_, _ = fmt.Fprintf(out, "generated %s\n", *outPath)
 	}
 
 	peerLn, err := net.Listen("tcp", *peerAddr)
@@ -135,6 +126,23 @@ func cmdServe(ctx context.Context, args []string, out, errOut io.Writer) error {
 	httpLn, err := net.Listen("tcp", *httpAddr)
 	if err != nil {
 		return err
+	}
+	defer func() { _ = httpLn.Close() }()
+
+	if ann == "" {
+		ann = "http://127.0.0.1" + portOf(httpLn.Addr().String()) + "/announce"
+	}
+
+	if t == nil {
+		built, err := buildTorrent(*name, *size, *piece)
+		if err != nil {
+			return err
+		}
+		if err := built.WriteFile(*outPath, ann); err != nil {
+			return err
+		}
+		t = built
+		_, _ = fmt.Fprintf(out, "generated %s\n", *outPath)
 	}
 
 	srv := newBenchServer(t, ann, peerLn, errOut)
@@ -393,7 +401,11 @@ func parseSize(s string) (int64, error) {
 			if err != nil {
 				return 0, err
 			}
-			return int64(f * float64(u.mult)), nil
+			v := f * float64(u.mult)
+			if math.IsNaN(v) || v >= math.MaxInt64 || v < math.MinInt64 {
+				return 0, errors.New("size out of range")
+			}
+			return int64(v), nil
 		}
 	}
 	return strconv.ParseInt(s, 10, 64)
