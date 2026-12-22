@@ -46,6 +46,9 @@ qbit_benchmark leech -torrent qbench.torrent -addr {qbittorrent-ip}:{port} -n 1
 Results print per connection and as an aggregate before the run exits, and the same qbench.torrent works for as many runs as you like.
 Without -n, leech opens four parallel connections, but qBittorrent accepts a single connection per remote IP like most clients and closes the others as they arrive.
 
+Pieces are requested in order by default, which is the easiest case for the disk.
+Adding -random shuffles the pieces while still reading each one whole, and keeps up to 500 blocks in flight, which is how a qBittorrent peer behaves when every piece is equally common in the swarm.
+
 ## Sizes and pieces
 
 Sizes take KiB, MiB and GiB, their decimal KB, MB and GB forms, or a plain byte count, and fractions such as 1.5GiB work too.

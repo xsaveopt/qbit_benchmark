@@ -135,6 +135,49 @@ func TestLeecherDownloadsWholeTorrent(t *testing.T) {
 	}
 }
 
+func TestRandomLeecherDownloadsWholeTorrent(t *testing.T) {
+	tor := testTorrent(t, 200*65536+1234)
+	addr, _ := startSeeder(t, tor)
+
+	res, err := NewRandomLeecher(tor).Download(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Bytes != tor.TotalSize {
+		t.Fatalf("downloaded %d bytes, want %d", res.Bytes, tor.TotalSize)
+	}
+}
+
+func TestRandomPlanShufflesWholePieces(t *testing.T) {
+	tor := testTorrent(t, 200*65536+1234)
+	seen := make(map[int]bool)
+	inOrder := true
+	last := -1
+	next := 0
+	for _, b := range NewRandomLeecher(tor).plan() {
+		if b.begin == 0 {
+			if seen[b.index] {
+				t.Fatalf("piece %d was planned twice", b.index)
+			}
+			seen[b.index] = true
+			if b.index < last {
+				inOrder = false
+			}
+			last, next = b.index, 0
+		}
+		if b.index != last || b.begin != next {
+			t.Fatalf("block %d+%d interrupts piece %d at %d", b.index, b.begin, last, next)
+		}
+		next += b.length
+	}
+	if len(seen) != int(tor.NumPieces()) {
+		t.Fatalf("planned %d pieces, want %d", len(seen), tor.NumPieces())
+	}
+	if inOrder {
+		t.Fatal("pieces were planned in order")
+	}
+}
+
 func TestSeederServesTheCorrectBytes(t *testing.T) {
 	tor := testTorrent(t, 3*65536)
 	addr, _ := startSeeder(t, tor)

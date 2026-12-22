@@ -239,6 +239,7 @@ func cmdLeech(args []string, out, errOut io.Writer) error {
 	torrentPath := fs.String("torrent", "", "the .torrent the target is seeding (required)")
 	addr := fs.String("addr", "", "target peer host:port to pull from (required)")
 	n := fs.Int("n", 4, "number of parallel connections")
+	random := fs.Bool("random", false, "request whole pieces in random order with up to 500 blocks in flight, like a qBittorrent peer")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -262,7 +263,11 @@ func cmdLeech(args []string, out, errOut io.Writer) error {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			results[i], errs[i] = peer.NewLeecher(t).Download(*addr)
+			leecher := peer.NewLeecher(t)
+			if *random {
+				leecher = peer.NewRandomLeecher(t)
+			}
+			results[i], errs[i] = leecher.Download(*addr)
 		}(i)
 	}
 	wg.Wait()

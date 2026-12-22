@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"math/rand/v2"
 	"net"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 
 const blockSize = 16 * 1024
 const pipelineWindow = 64
+const randomPipelineWindow = 500
 const ioTimeout = 10 * time.Second
 
 type Result struct {
@@ -29,10 +31,17 @@ func (r Result) MBps() float64 {
 type Leecher struct {
 	t      *metainfo.Torrent
 	peerID [20]byte
+	random bool
 }
 
 func NewLeecher(t *metainfo.Torrent) *Leecher {
 	return &Leecher{t: t, peerID: NewPeerID()}
+}
+
+func NewRandomLeecher(t *metainfo.Torrent) *Leecher {
+	l := NewLeecher(t)
+	l.random = true
+	return l
 }
 
 type blockReq struct {
@@ -72,6 +81,10 @@ func (l *Leecher) Download(addr string) (Result, error) {
 	}
 
 	blocks := l.plan()
+	window := pipelineWindow
+	if l.random {
+		window = randomPipelineWindow
+	}
 	start := time.Now()
 	var got int64
 	sendIdx := 0
@@ -88,7 +101,7 @@ func (l *Leecher) Download(addr string) (Result, error) {
 		return writeMessage(conn, msgRequest, payload)
 	}
 
-	for sendIdx < len(blocks) && sendIdx < pipelineWindow {
+	for sendIdx < len(blocks) && sendIdx < window {
 		if err := send(); err != nil {
 			return Result{}, err
 		}
@@ -133,8 +146,15 @@ func (l *Leecher) Download(addr string) (Result, error) {
 }
 
 func (l *Leecher) plan() []blockReq {
+	order := make([]int, l.t.NumPieces())
+	for i := range order {
+		order[i] = i
+	}
+	if l.random {
+		rand.Shuffle(len(order), func(a, b int) { order[a], order[b] = order[b], order[a] })
+	}
 	var blocks []blockReq
-	for i := 0; i < int(l.t.NumPieces()); i++ {
+	for _, i := range order {
 		ps := l.t.PieceSize(i)
 		for begin := 0; begin < ps; begin += blockSize {
 			length := blockSize
