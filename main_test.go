@@ -84,26 +84,26 @@ func TestParseSizeKeepsNegativesForTheCallerToReject(t *testing.T) {
 	if got != -5<<20 {
 		t.Fatalf("parseSize = %d, want %d", got, -5<<20)
 	}
-	if _, err := buildTorrent("x", "-5MiB", "1MiB"); err == nil {
+	if _, err := buildTorrent("x", "-5MiB", "1MiB", io.Discard); err == nil {
 		t.Fatal("buildTorrent accepted a negative size")
 	}
 }
 
 func TestBuildTorrent(t *testing.T) {
-	tor, err := buildTorrent("bench", "1MiB", "256KiB")
+	tor, err := buildTorrent("bench", "1MiB", "256KiB", io.Discard)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if tor.Name != "bench" || tor.TotalSize != 1<<20 || tor.PieceLength != 256<<10 {
 		t.Fatalf("unexpected torrent %+v", tor)
 	}
-	if _, err := buildTorrent("x", "notasize", "1MiB"); err == nil {
+	if _, err := buildTorrent("x", "notasize", "1MiB", io.Discard); err == nil {
 		t.Fatal("expected an error for a bad size")
 	}
-	if _, err := buildTorrent("x", "1MiB", "notasize"); err == nil {
+	if _, err := buildTorrent("x", "1MiB", "notasize", io.Discard); err == nil {
 		t.Fatal("expected an error for a bad piece length")
 	}
-	if _, err := buildTorrent("x", "1MiB", "100KiB"); err == nil {
+	if _, err := buildTorrent("x", "1MiB", "100KiB", io.Discard); err == nil {
 		t.Fatal("expected an error for a piece length that is not a multiple of 16KiB")
 	}
 }

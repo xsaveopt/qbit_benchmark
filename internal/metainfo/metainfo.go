@@ -29,6 +29,10 @@ type Torrent struct {
 }
 
 func New(name string, totalSize, pieceLength int64) (*Torrent, error) {
+	return NewWithProgress(name, totalSize, pieceLength, func(int) {})
+}
+
+func NewWithProgress(name string, totalSize, pieceLength int64, onHashed func(bytes int)) (*Torrent, error) {
 	if totalSize <= 0 {
 		return nil, errors.New("metainfo: total size must be positive")
 	}
@@ -39,7 +43,7 @@ func New(name string, totalSize, pieceLength int64) (*Torrent, error) {
 	if _, err := rand.Read(t.Seed[:]); err != nil {
 		return nil, err
 	}
-	t.computePieces()
+	t.computePieces(onHashed)
 	if err := t.computeInfoHash(); err != nil {
 		return nil, err
 	}
@@ -110,7 +114,7 @@ func (t *Torrent) Block(index, begin, length int) []byte {
 	return out
 }
 
-func (t *Torrent) computePieces() {
+func (t *Torrent) computePieces(onHashed func(bytes int)) {
 	n := int(t.NumPieces())
 	t.pieces = make([]byte, n*20)
 	var wg sync.WaitGroup
@@ -123,6 +127,7 @@ func (t *Torrent) computePieces() {
 			defer func() { <-sem }()
 			h := sha1.Sum(t.PieceData(idx))
 			copy(t.pieces[idx*20:], h[:])
+			onHashed(t.PieceSize(idx))
 		}(i)
 	}
 	wg.Wait()

@@ -77,7 +77,7 @@ func cmdGen(args []string, out, errOut io.Writer) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	t, err := buildTorrent(*name, *size, *piece)
+	t, err := buildTorrent(*name, *size, *piece, errOut)
 	if err != nil {
 		return err
 	}
@@ -134,7 +134,7 @@ func cmdServe(ctx context.Context, args []string, out, errOut io.Writer) error {
 	}
 
 	if t == nil {
-		built, err := buildTorrent(*name, *size, *piece)
+		built, err := buildTorrent(*name, *size, *piece, errOut)
 		if err != nil {
 			return err
 		}
@@ -320,7 +320,7 @@ func cmdHealthcheck(args []string, errOut io.Writer) error {
 	return nil
 }
 
-func buildTorrent(name, size, piece string) (*metainfo.Torrent, error) {
+func buildTorrent(name, size, piece string, progress io.Writer) (*metainfo.Torrent, error) {
 	total, err := parseSize(size)
 	if err != nil {
 		return nil, fmt.Errorf("size: %w", err)
@@ -329,7 +329,38 @@ func buildTorrent(name, size, piece string) (*metainfo.Torrent, error) {
 	if err != nil {
 		return nil, fmt.Errorf("piece: %w", err)
 	}
-	return metainfo.New(name, total, pieceLen)
+
+	var hashed atomic.Int64
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	done := make(chan struct{})
+	var reporting sync.WaitGroup
+	reporting.Add(1)
+	go func() {
+		defer reporting.Done()
+		reportHashing(progress, hashed.Load, total, ticker.C, done)
+	}()
+	defer reporting.Wait()
+	defer close(done)
+
+	return metainfo.NewWithProgress(name, total, pieceLen, func(n int) { hashed.Add(int64(n)) })
+}
+
+func reportHashing(w io.Writer, hashed func() int64, total int64, tick <-chan time.Time, done <-chan struct{}) {
+	printed := false
+	for {
+		select {
+		case <-done:
+			if printed {
+				_, _ = fmt.Fprintln(w)
+			}
+			return
+		case <-tick:
+			cur := hashed()
+			_, _ = fmt.Fprintf(w, "\rhashed %s of %s (%.0f%%)        ", humanBytes(cur), humanBytes(total), 100*float64(cur)/float64(total))
+			printed = true
+		}
+	}
 }
 
 func printTorrent(w io.Writer, t *metainfo.Torrent, path, announce string) {
